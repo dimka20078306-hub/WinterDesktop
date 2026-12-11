@@ -20,3 +20,9 @@ config.json
 compare_render.py
 test_path.py
 test_render_order.py
+
+# Internal development documentation
+STAGE1_REPORT.md
+STAGE2_REPORT.md
+STAGE34_REPORT.md
+TECHNICAL_PLAN.md
