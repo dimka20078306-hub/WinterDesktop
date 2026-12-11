@@ -15,3 +15,8 @@ Thumbs.db
 .DS_Store
 config.json
 config.json
+
+# Development test files
+compare_render.py
+test_path.py
+test_render_order.py
