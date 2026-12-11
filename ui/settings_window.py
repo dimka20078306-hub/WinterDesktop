@@ -22,10 +22,17 @@ from core.config import ConfigManager, DEFAULT_CONFIG
 class SettingsWindow(QDialog):
     enabled_changed = Signal(bool)
 
-    def __init__(self, overlay, config: Optional[ConfigManager] = None, parent=None):
+    def __init__(self, overlay, config: Optional[ConfigManager] = None, parent=None, app_icon=None):
         super().__init__(parent)
         self._overlay = overlay
         self._config = config if config is not None else overlay._config
+        if app_icon is not None and not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+        else:
+            icon_path = Path(__file__).resolve().parent.parent / "WinterDesktop.ico"
+            if icon_path.exists():
+                from PySide6.QtGui import QIcon
+                self.setWindowIcon(QIcon(str(icon_path)))
 
         self.setWindowTitle("Winter Desktop — Настройки")
         self.setMinimumWidth(440)

@@ -93,9 +93,16 @@ def main():
     overlay = DesktopOverlay(config=config)
     overlay.show()
 
+    # App icon (готовый .ico из папки проекта)
+    from PySide6.QtGui import QIcon
+    icon_path = Path(__file__).resolve().parent / "WinterDesktop.ico"
+    app_icon = QIcon(str(icon_path)) if icon_path.exists() else QIcon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
+
     # System Tray
     from ui.tray_icon import TrayIcon
-    tray = TrayIcon()
+    tray = TrayIcon(app_icon=app_icon)
     tray.show()
 
     # Settings Window (ленивая инициализация)
@@ -105,7 +112,7 @@ def main():
         nonlocal settings_window
         if settings_window is None:
             from ui.settings_window import SettingsWindow
-            settings_window = SettingsWindow(overlay, config=config)
+            settings_window = SettingsWindow(overlay, config=config, app_icon=app_icon)
             settings_window.enabled_changed.connect(tray.update_snow_state)
         settings_window.show()
         settings_window.raise_()

@@ -9,10 +9,10 @@ from PySide6.QtCore import Qt, QTimer, QRect
 from PySide6.QtGui import QPainter, QColor, QPen
 
 from windows.win32_api import (
-    user32, HWND_TOPMOST,
+    user32, HWND_BOTTOM, HWND_NOTOPMOST,
     WS_EX_TRANSPARENT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SWP_FRAMECHANGED,
-    get_virtual_screen_rect, set_window_ex_style,
+    get_virtual_screen_rect, set_window_ex_style, attach_to_desktop,
 )
 from core.particle_system import ParticleSystem
 from core.snow_accumulation import SnowAccumulation
@@ -35,12 +35,13 @@ class DesktopOverlay(QWidget):
         self._config = config if config is not None else ConfigManager()
         self._debug_overlay = debug
 
+        # Важно: БЕЗ WindowStaysOnTopHint. Окно должно быть ниже обычных приложений,
+        # но выше рабочего стола/иконок (размещение в desktop z-order).
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
             Qt.WindowType.Tool |
             Qt.WindowType.WindowTransparentForInput |
-            Qt.WindowType.WindowDoesNotAcceptFocus |
-            Qt.WindowType.WindowStaysOnTopHint
+            Qt.WindowType.WindowDoesNotAcceptFocus
         )
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -119,12 +120,19 @@ class DesktopOverlay(QWidget):
         )
 
     def _setup_z_order(self):
-        """Размещает оверлей поверх панели задач, чтобы снег падал на её верхний край."""
+        """Размещает overlay над рабочим столом/иконками, но ниже обычных окон."""
         hwnd = int(self.winId())
-        user32.SetWindowPos(
-            hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
-        )
+        # Основной путь: привязка к desktop z-order (без TOPMOST).
+        if not attach_to_desktop(hwnd):
+            # Fallback: хотя бы убрать TOPMOST и опустить в низ обычного z-order.
+            user32.SetWindowPos(
+                hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
+            )
+            user32.SetWindowPos(
+                hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+            )
 
     def paintEvent(self, event):
         painter = QPainter(self)

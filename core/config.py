@@ -4,7 +4,9 @@
 
 import copy
 import json
+import os
 import sys
+import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -55,8 +57,25 @@ class ConfigManager:
 
     def __init__(self, config_path: Optional[str] = None):
         if config_path is None:
-            base_dir = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent.parent
-            config_path = base_dir / "config.json"
+            if getattr(sys, 'frozen', False):
+                appdata = os.environ.get("APPDATA")
+                if appdata:
+                    base_dir = Path(appdata) / "WinterDesktop"
+                else:
+                    base_dir = Path.home() / "AppData" / "Roaming" / "WinterDesktop"
+
+                config_path = base_dir / "config.json"
+
+                # Однократно переносим старые настройки из папки EXE.
+                legacy_config = Path(sys.executable).parent / "config.json"
+                if not Path(config_path).exists() and legacy_config.is_file():
+                    try:
+                        Path(config_path).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(legacy_config, config_path)
+                    except Exception as e:
+                        log.warning(f"Could not migrate legacy config: {e}")
+            else:
+                config_path = Path(__file__).parent.parent / "config.json"
 
         self._config_path = Path(config_path)
         self._config = copy.deepcopy(DEFAULT_CONFIG)
@@ -68,7 +87,6 @@ class ConfigManager:
             try:
                 with open(self._config_path, 'r', encoding='utf-8') as f:
                     loaded = json.load(f)
-                # Сливаем с дефолтами (на случай новых ключей)
                 self._config = self._merge_dicts(copy.deepcopy(DEFAULT_CONFIG), loaded)
                 log.info(f"Config loaded from {self._config_path}")
             except Exception as e:
@@ -76,7 +94,8 @@ class ConfigManager:
                 self._config = copy.deepcopy(DEFAULT_CONFIG)
         else:
             log.info("Config file not found, using defaults")
-            self.save()  # Создаём файл с дефолтами
+            self.save()
+
         return self._config
 
     def save(self) -> bool:
@@ -92,24 +111,28 @@ class ConfigManager:
             return False
 
     def get(self, key: str, default: Any = None) -> Any:
-        """Получает значение по точечному ключу (например 'snowfall.intensity')."""
+        """Получает значение по точечному ключу."""
         keys = key.split('.')
         value = self._config
+
         for k in keys:
             if isinstance(value, dict) and k in value:
                 value = value[k]
             else:
                 return default
+
         return value
 
     def set(self, key: str, value: Any) -> bool:
         """Устанавливает значение по точечному ключу."""
         keys = key.split('.')
         target = self._config
+
         for k in keys[:-1]:
             if k not in target:
                 target[k] = {}
             target = target[k]
+
         target[keys[-1]] = value
         return True
 
@@ -117,6 +140,7 @@ class ConfigManager:
         """Обновляет целую секцию конфигурации."""
         if section not in self._config:
             self._config[section] = {}
+
         self._config[section].update(values)
         return True
 
@@ -132,4 +156,5 @@ class ConfigManager:
                 base[key] = ConfigManager._merge_dicts(base[key], value)
             else:
                 base[key] = value
+
         return base

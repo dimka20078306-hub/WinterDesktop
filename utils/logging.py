@@ -3,6 +3,7 @@
 """
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -10,18 +11,29 @@ from pathlib import Path
 def setup_logging(log_file: str = None, level: int = logging.DEBUG):
     """
     Настраивает логирование в файл и (опционально) в консоль.
-    Для GUI приложения (pythonw.exe) консоль может отсутствовать.
     """
+
     if log_file is None:
-        # Рядом с исполняемым файлом
-        base_dir = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent.parent
+        if getattr(sys, 'frozen', False):
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                base_dir = Path(appdata) / "WinterDesktop"
+            else:
+                base_dir = Path.home() / "AppData" / "Roaming" / "WinterDesktop"
+        else:
+            base_dir = Path(__file__).parent.parent
+
         log_file = base_dir / "winter_desktop.log"
+
+    log_file = Path(log_file)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
 
     handlers = []
 
-    # Файловый обработчик (всегда)
+    # Файловый обработчик
     file_handler = logging.FileHandler(log_file, encoding='utf-8')
     file_handler.setLevel(level)
+
     file_formatter = logging.Formatter(
         '%(asctime)s [%(levelname)s] %(name)s: %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S'
@@ -29,7 +41,7 @@ def setup_logging(log_file: str = None, level: int = logging.DEBUG):
     file_handler.setFormatter(file_formatter)
     handlers.append(file_handler)
 
-    # Консольный обработчик (только если есть консоль)
+    # Консольный обработчик (если доступна консоль)
     if sys.stdout and hasattr(sys.stdout, 'fileno'):
         try:
             console_handler = logging.StreamHandler(sys.stdout)
@@ -40,7 +52,6 @@ def setup_logging(log_file: str = None, level: int = logging.DEBUG):
         except Exception:
             pass
 
-    # Настройка root logger
     logging.basicConfig(
         level=level,
         handlers=handlers,

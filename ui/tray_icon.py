@@ -2,6 +2,8 @@
 System Tray Icon для Winter Desktop.
 """
 
+from pathlib import Path
+
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu
 from PySide6.QtGui import QIcon, QAction, QPixmap, QPainter, QColor
 from PySide6.QtCore import QObject, Signal, Qt
@@ -15,12 +17,12 @@ class TrayIcon(QObject):
     pause_resume_requested = Signal()
     quit_requested = Signal()
     
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, app_icon: QIcon = None):
         super().__init__(parent)
         self._tray = QSystemTrayIcon()
         self._tray.activated.connect(self._on_activated)
         self._setup_menu()
-        self._setup_icon()
+        self._setup_icon(app_icon)
 
     def _on_activated(self, reason):
         if reason in (
@@ -29,26 +31,32 @@ class TrayIcon(QObject):
         ):
             self.show_settings_requested.emit()
         
-    def _setup_icon(self):
-        """Настраивает иконку трея."""
-        # Создаём простую иконку программно (снежинка)
-        from PySide6.QtGui import QPixmap, QPainter, QColor
-        pixmap = QPixmap(32, 32)
-        pixmap.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setBrush(QColor(255, 255, 255, 220))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(8, 8, 16, 16)
-        painter.drawEllipse(14, 2, 4, 4)
-        painter.drawEllipse(2, 14, 4, 4)
-        painter.drawEllipse(24, 14, 4, 4)
-        painter.drawEllipse(8, 2, 4, 4)
-        painter.drawEllipse(20, 8, 4, 4)
-        painter.end()
-        self._tray.setIcon(QIcon(pixmap))
+    def _setup_icon(self, app_icon: QIcon = None):
+        """????????????? ?????? ????."""
+        icon = app_icon if isinstance(app_icon, QIcon) and not app_icon.isNull() else None
+        if icon is None:
+            icon_path = Path(__file__).resolve().parent.parent / "WinterDesktop.ico"
+            if icon_path.exists():
+                icon = QIcon(str(icon_path))
+        if icon is None or icon.isNull():
+            # Fallback: ??????? ???????????, ???? .ico ???????????.
+            pixmap = QPixmap(32, 32)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setBrush(QColor(255, 255, 255, 220))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(8, 8, 16, 16)
+            painter.drawEllipse(14, 2, 4, 4)
+            painter.drawEllipse(2, 14, 4, 4)
+            painter.drawEllipse(24, 14, 4, 4)
+            painter.drawEllipse(8, 2, 4, 4)
+            painter.drawEllipse(20, 8, 4, 4)
+            painter.end()
+            icon = QIcon(pixmap)
+        self._tray.setIcon(icon)
         self._tray.setToolTip("Winter Desktop")
-        
+
     def _setup_menu(self):
         """Создаёт контекстное меню."""
         self._menu = QMenu()

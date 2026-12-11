@@ -436,3 +436,59 @@ def find_worker_w_under_progman(progman_hwnd: HWND) -> list:
     EnumChildProc = ctypes.WINFUNCTYPE(BOOL, HWND, LPARAM)
     user32.EnumChildWindows(progman_hwnd, EnumChildProc(callback), 0)
     return worker_windows
+
+
+def _ensure_worker_w() -> HWND:
+    """Ask Progman to spawn WorkerW (needed on Win10/11 desktop layering)."""
+    progman = user32.FindWindowW("Progman", None)
+    if not progman:
+        return HWND(0)
+    result = ULONG_PTR(0)
+    # 0x052C spawns WorkerW behind desktop icons on modern Windows.
+    user32.SendMessageTimeoutW(progman, 0x052C, 0xD, 0, SMTO_NORMAL, 1000, ctypes.byref(result))
+    user32.SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_NORMAL, 1000, ctypes.byref(result))
+    return progman
+
+
+def attach_to_desktop(hwnd: HWND) -> bool:
+    """
+    Place overlay in desktop z-order: above desktop/icons, below normal application windows.
+    No topmost flag, no window tracking.
+
+    Strategy:
+    - Ensure WorkerW exists (standard Progman 0x052C handshake).
+    - Remove TOPMOST.
+    - Place window just above Progman (bottom of normal windows, but above desktop shell).
+      Normal application windows remain above it naturally.
+    """
+    if not hwnd or not is_window_valid(hwnd):
+        return False
+
+    progman = _ensure_worker_w()
+    if not progman:
+        progman = user32.FindWindowW("Progman", None)
+
+    # Remove topmost if it was ever set.
+    user32.SetWindowPos(
+        hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER
+    )
+
+    if progman and is_window_valid(progman):
+        # Insert just above Progman: place hwnd after the window currently above Progman.
+        prev = user32.GetWindow(progman, GW_HWNDPREV)
+        if prev == hwnd:
+            # Already directly above Progman.
+            return True
+        insert_after = prev if prev else HWND_BOTTOM
+        user32.SetWindowPos(
+            hwnd, insert_after, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        )
+    else:
+        # Fallback: bottom of normal z-band.
+        user32.SetWindowPos(
+            hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        )
+    return True
