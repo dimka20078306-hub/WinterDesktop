@@ -10,12 +10,20 @@ from typing import List, Optional
 from PySide6.QtCore import QRect
 
 from windows.win32_api import (
-    user32, kernel32, SMTO_NORMAL, ULONG_PTR,
+    user32, kernel32, shcore, SMTO_NORMAL, ULONG_PTR,
     LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMPOSITION, LVIR_ICON,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-    get_window_rect_safe, is_window_valid, find_taskbar, find_desktop_listview,
+    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
+    get_window_rect_safe, is_window_valid, find_taskbar, find_all_taskbars, find_desktop_listview,
+    get_monitor_rect_logical, get_monitor_info_logical,
 )
 
+
+# ============================================================
+# DPI Awareness Constants
+# ============================================================
+MDT_EFFECTIVE_DPI = 0
+MDT_ANGULAR_DPI = 1
+MDT_RAW_DPI = 2
 
 # ============================================================
 # Константы для VirtualAllocEx
@@ -95,13 +103,13 @@ def _write_process_memory(h_process: int, addr: int, buffer: ctypes.Structure, s
 class DesktopDetector:
     """
     Обнаруживает и кэширует геометрию поверхностей рабочего стола:
-    - Таскбар (Shell_TrayWnd / TaskbarFrameHost)
+    - Таскбары (Shell_TrayWnd / Shell_SecondaryTrayWnd / TaskbarFrameHost) на всех мониторах
     - Иконки рабочего стола (SysListView32 -> LVM_GETITEMRECT)
     """
 
     def __init__(self):
-        self._taskbar_rect = QRect()
-        self._taskbar_hwnd = 0
+        self._taskbar_rects: List[QRect] = []  # Список прямоугольников таскбаров (по одному на монитор)
+        self._taskbar_hwnds: List[int] = []    # HWNDs таскбаров
         self._listview_hwnd = 0
         self._icons_rects: List[QRect] = []
         self._icons_valid = False
@@ -115,10 +123,14 @@ class DesktopDetector:
         self._force_update_on_next = True
 
     def initialize(self) -> bool:
-        self._taskbar_hwnd = find_taskbar()
-        self._update_taskbar_rect()
-        if not self._taskbar_rect.isEmpty():
-            print(f"[Detector] Taskbar detected: HWND={self._taskbar_hwnd}, rect={self._taskbar_rect}")
+        """Initialize detector using Qt screen geometries (logical coordinates)."""
+        # Find HWNDs for potential future use (icons, etc.)
+        self._taskbar_hwnds = find_all_taskbars()
+
+        # Use Qt screen geometries to determine taskbar positions (always logical coordinates)
+        self._update_taskbar_rects_from_qt_screens()
+        for hwnd, rect in zip(self._taskbar_hwnds, self._taskbar_rects):
+            print(f"[Detector] Taskbar detected: HWND={hwnd}, rect={rect}")
 
         progman, defview, listview = find_desktop_listview()
         if listview:
@@ -153,38 +165,100 @@ class DesktopDetector:
             kernel32.CloseHandle(self._explorer_handle)
             self._explorer_handle = 0
 
-    def _update_taskbar_rect(self):
-        if not self._taskbar_hwnd or not is_window_valid(self._taskbar_hwnd):
-            self._taskbar_hwnd = find_taskbar()
-        if self._taskbar_hwnd and is_window_valid(self._taskbar_hwnd):
-            rect = get_window_rect_safe(self._taskbar_hwnd)
-            qrect = QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
-            if not qrect.isEmpty():
-                self._taskbar_rect = qrect
-                return
+    def _update_taskbar_rects_from_qt_screens(self):
+        """Update taskbar rects using Qt screen geometries (always logical coordinates).
+        Matches HWNDs to screens by position.
+        """
+        from PySide6.QtGui import QGuiApplication
 
-        # Fallback через рабочую область основного монитора (rcMonitor vs rcWork)
-        monitor = user32.MonitorFromPoint(wintypes.POINT(0, 0), MONITOR_DEFAULTTOPRIMARY)
-        if monitor:
-            info = MONITORINFO()
-            info.cbSize = ctypes.sizeof(MONITORINFO)
-            if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-                m = info.rcMonitor
-                w = info.rcWork
-                if w.bottom < m.bottom:
-                    self._taskbar_rect = QRect(m.left, w.bottom, m.right - m.left, m.bottom - w.bottom)
-                    return
-                if w.top > m.top:
-                    self._taskbar_rect = QRect(m.left, m.top, m.right - m.left, w.top - m.top)
-                    return
-                if w.left > m.left:
-                    self._taskbar_rect = QRect(m.left, m.top, w.left - m.left, m.bottom - m.top)
-                    return
-                if w.right < m.right:
-                    self._taskbar_rect = QRect(w.right, m.top, m.right - w.right, m.bottom - m.top)
-                    return
+        # Build screen rect map: monitor handle -> QRect (logical)
+        # We can't easily get monitor handle from Qt, so match by geometry
+        screens = QGuiApplication.screens()
+        screen_rects = []
+        for screen in screens:
+            geom = screen.geometry()
+            avail = screen.availableGeometry()
+            # Taskbar is typically at the bottom of available geometry
+            # Detect which edge has the gap
+            gap_bottom = geom.bottom() - avail.bottom()
+            gap_top = avail.top() - geom.top()
+            gap_left = avail.left() - geom.left()
+            gap_right = geom.right() - avail.right()
 
-        self._taskbar_rect = QRect()
+            if gap_bottom > 0:
+                # Taskbar at bottom
+                screen_rects.append(QRect(avail.left(), avail.bottom(), avail.width(), gap_bottom))
+            elif gap_top > 0:
+                # Taskbar at top
+                screen_rects.append(QRect(avail.left(), geom.top(), avail.width(), gap_top))
+            elif gap_left > 0:
+                # Taskbar at left
+                screen_rects.append(QRect(geom.left(), avail.top(), gap_left, avail.height()))
+            elif gap_right > 0:
+                # Taskbar at right
+                screen_rects.append(QRect(avail.right(), avail.top(), gap_right, avail.height()))
+
+        # Match HWNDs to screen rects by position overlap
+        new_rects = []
+        matched_screens = set()
+
+        for hwnd in self._taskbar_hwnds:
+            if not is_window_valid(hwnd):
+                continue
+
+            # Get Win32 rect and convert to LOGICAL coordinates for matching
+            rect = get_window_rect_safe(hwnd)
+            if rect.right <= rect.left or rect.bottom <= rect.top:
+                continue
+
+            # Convert Win32 physical rect to LOGICAL coordinates using monitor DPI
+            monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            dpi_x = wintypes.UINT()
+            dpi_y = wintypes.UINT()
+            shcore.GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+            scale = dpi_x.value / 96.0 if dpi_x.value > 0 else 1.0
+
+            if scale != 1.0:
+                hwnd_rect = QRect(
+                    int(round(rect.left / scale)),
+                    int(round(rect.top / scale)),
+                    int(round((rect.right - rect.left) / scale)),
+                    int(round((rect.bottom - rect.top) / scale))
+                )
+            else:
+                hwnd_rect = QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+
+            # Find matching screen rect (best overlap)
+            best_match = None
+            best_overlap = 0
+            for i, srect in enumerate(screen_rects):
+                if i in matched_screens:
+                    continue
+                # Check overlap
+                overlap = hwnd_rect.intersected(srect)
+                if not overlap.isEmpty():
+                    area = overlap.width() * overlap.height()
+                    if area > best_overlap:
+                        best_overlap = area
+                        best_match = (i, srect)
+
+            if best_match:
+                i, srect = best_match
+                matched_screens.add(i)
+                new_rects.append(srect)
+            else:
+                # Fallback: use converted hwnd rect (logical coordinates)
+                new_rects.append(hwnd_rect)
+
+        if new_rects:
+            self._taskbar_rects = new_rects
+        else:
+            self._taskbar_rects = []
+
+    def _update_taskbar_rects(self):
+        """Runtime update: use Qt screen geometries (logical coordinates only).
+        No Win32 DPI conversion needed - Qt screens are always logical."""
+        self._update_taskbar_rects_from_qt_screens()
 
     def _update_icons_rects(self):
         if not self._listview_hwnd or not is_window_valid(self._listview_hwnd):
@@ -280,10 +354,10 @@ class DesktopDetector:
         self._last_update_time = now
         self._force_update_on_next = False
 
-        old_taskbar = self._taskbar_rect
-        self._update_taskbar_rect()
-        if old_taskbar != self._taskbar_rect:
-            print(f"[Detector] Taskbar geometry changed: {self._taskbar_rect}")
+        old_taskbars = list(self._taskbar_rects)
+        self._update_taskbar_rects()
+        if old_taskbars != self._taskbar_rects:
+            print(f"[Detector] Taskbar geometry changed: {self._taskbar_rects}")
 
         old_count = len(self._icons_rects)
         self._update_icons_rects()
@@ -294,7 +368,14 @@ class DesktopDetector:
         self._force_update_on_next = True
 
     def get_taskbar_rect(self) -> QRect:
-        return self._taskbar_rect
+        """Возвращает основной (первый) таскбар для обратной совместимости."""
+        if self._taskbar_rects:
+            return self._taskbar_rects[0]
+        return QRect()
+
+    def get_taskbar_rects(self) -> List[QRect]:
+        """Возвращает все таскбары (по одному на монитор)."""
+        return list(self._taskbar_rects)
 
     def get_icons_rects(self) -> List[QRect]:
         return self._icons_rects
@@ -302,13 +383,14 @@ class DesktopDetector:
     def get_surfaces_for_collision(self) -> List[QRect]:
         surfaces = []
 
-        if not self._taskbar_rect.isEmpty():
-            surfaces.append(QRect(
-                self._taskbar_rect.left(),
-                self._taskbar_rect.top() - 2,
-                self._taskbar_rect.width(),
-                4
-            ))
+        for taskbar_rect in self._taskbar_rects:
+            if not taskbar_rect.isEmpty():
+                surfaces.append(QRect(
+                    taskbar_rect.left(),
+                    taskbar_rect.top() - 2,
+                    taskbar_rect.width(),
+                    4
+                ))
 
         for icon_rect in self._icons_rects:
             surfaces.append(QRect(
@@ -323,9 +405,10 @@ class DesktopDetector:
     def get_ground_y(self, x: float, screen_bottom: int) -> float:
         ground_y = screen_bottom
 
-        if not self._taskbar_rect.isEmpty():
-            if self._taskbar_rect.left() <= x <= self._taskbar_rect.right():
-                ground_y = min(ground_y, self._taskbar_rect.top())
+        for taskbar_rect in self._taskbar_rects:
+            if not taskbar_rect.isEmpty():
+                if taskbar_rect.left() <= x <= taskbar_rect.right():
+                    ground_y = min(ground_y, taskbar_rect.top())
 
         for icon_rect in self._icons_rects:
             if icon_rect.left() <= x <= icon_rect.right():

@@ -1,17 +1,21 @@
 """
 Desktop Overlay - прозрачное клик-сквозь окно для снегопада и сугробов на Windows 11.
+Работает в физических пикселях для идеальной поддержки Multi-Monitor с разным DPI.
 """
 
 import time
-from typing import Optional
+import logging
+import ctypes
+from ctypes import wintypes
+from typing import Optional, List
 from PySide6.QtWidgets import QWidget
 from PySide6.QtCore import Qt, QTimer, QRect
-from PySide6.QtGui import QPainter, QColor, QPen
+from PySide6.QtGui import QPainter, QColor, QPen, QGuiApplication, QTransform
 
 from windows.win32_api import (
     user32, HWND_BOTTOM, HWND_NOTOPMOST,
     WS_EX_TRANSPARENT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOZORDER,
     get_virtual_screen_rect, set_window_ex_style, attach_to_desktop,
 )
 from core.particle_system import ParticleSystem
@@ -19,24 +23,54 @@ from core.snow_accumulation import SnowAccumulation
 from windows.desktop_detector import DesktopDetector
 from core.config import ConfigManager
 
+logger = logging.getLogger(__name__)
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD)
+    ]
+
+def get_physical_work_areas() -> List[QRect]:
+    """Возвращает список физических прямоугольников рабочих областей для каждого монитора."""
+    rects = []
+    monitors = []
+
+    MonitorEnumProc = ctypes.WINFUNCTYPE(
+        ctypes.c_bool,
+        wintypes.HMONITOR,
+        wintypes.HDC,
+        ctypes.POINTER(wintypes.RECT),
+        wintypes.LPARAM
+    )
+
+    def callback(hMonitor, hdc, lprcMonitor, data):
+        monitors.append(hMonitor)
+        return True
+
+    ctypes.windll.user32.EnumDisplayMonitors(None, None, MonitorEnumProc(callback), 0)
+
+    ctypes.windll.user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+    ctypes.windll.user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+    for hMonitor in monitors:
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if ctypes.windll.user32.GetMonitorInfoW(hMonitor, ctypes.byref(mi)):
+            rc = mi.rcWork
+            rects.append(QRect(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+    return rects
+
 
 class DesktopOverlay(QWidget):
-    """
-    Полноэкранный прозрачный оверлей над рабочим столом и панелью задач.
-    - WA_TranslucentBackground: честная альфа-прозрачность (сглаживание и полупрозрачность)
-    - WS_EX_TRANSPARENT + WindowTransparentForInput: все клики и перетаскивания проходят сквозь
-    - WS_EX_NOACTIVATE + WindowDoesNotAcceptFocus: не перехватывает фокус
-    - WS_EX_TOOLWINDOW: скрыто из панели задач и Alt+Tab
-    """
-
     def __init__(self, config: Optional[ConfigManager] = None, parent=None, debug: bool = False):
         super().__init__(parent)
 
         self._config = config if config is not None else ConfigManager()
         self._debug_overlay = debug
 
-        # Важно: БЕЗ WindowStaysOnTopHint. Окно должно быть ниже обычных приложений,
-        # но выше рабочего стола/иконок (размещение в desktop z-order).
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
             Qt.WindowType.Tool |
@@ -48,16 +82,22 @@ class DesktopOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
 
-        self._cached_vrect = self._query_virtual_rect()
+        # ИСПОЛЬЗУЕМ ФИЗИЧЕСКИЕ КООРДИНАТЫ WIN32
+        vrect = get_virtual_screen_rect()
+        self._cached_vrect = QRect(vrect.left, vrect.top, max(1, vrect.right - vrect.left), max(1, vrect.bottom - vrect.top))
+
         self.setGeometry(self._cached_vrect)
 
         self._detector = DesktopDetector()
         self._detector.initialize()
 
+        # Получаем физические рабочие области
+        self._tb_rects = self._get_surfaces_for_all_monitors()
+
         self._accumulation = SnowAccumulation(
             self._cached_vrect,
             self._config,
-            surface_rect=self._detector.get_taskbar_rect()
+            surface_rects=self._tb_rects
         )
 
         self._particle_system = ParticleSystem(
@@ -83,10 +123,44 @@ class DesktopOverlay(QWidget):
         self._frame_count = 0
         self.winId()
 
-    @staticmethod
-    def _query_virtual_rect() -> QRect:
+    def _get_surfaces_for_all_monitors(self) -> List[QRect]:
+        surfaces = []
+        for area in get_physical_work_areas():
+            # Нижняя граница рабочей области = верх таскбара (или низ экрана)
+            surfaces.append(QRect(area.left(), area.bottom(), area.width(), 1))
+        return surfaces
+
+    def showEvent(self, event):
+        super().showEvent(event)
+
+        hwnd = int(self.winId())
         vrect = get_virtual_screen_rect()
-        return QRect(vrect.left, vrect.top, max(1, vrect.right - vrect.left), max(1, vrect.bottom - vrect.top))
+
+        # ПРИНУДИТЕЛЬНО РАСТЯГИВАЕМ ОКНО НА ФИЗИЧЕСКИЙ ЭКРАН
+        user32.SetWindowPos(
+            hwnd, 0,
+            vrect.left, vrect.top,
+            vrect.right - vrect.left, vrect.bottom - vrect.top,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED
+        )
+
+        self._apply_win32_styles()
+        self._setup_z_order()
+
+    def _check_geometry_changes(self, force=False):
+        vrect = get_virtual_screen_rect()
+        new_rect = QRect(vrect.left, vrect.top, max(1, vrect.right - vrect.left), max(1, vrect.bottom - vrect.top))
+        rect_changed = new_rect != self._cached_vrect
+
+        if rect_changed or force:
+            self._cached_vrect = new_rect
+            self.setGeometry(new_rect)
+
+            self._tb_rects = self._get_surfaces_for_all_monitors()
+
+            self._particle_system.on_screen_resize(new_rect, self._tb_rects)
+            self._accumulation.on_screen_resize(new_rect, self._tb_rects)
+            self._setup_z_order()
 
     def _on_animation_tick(self):
         now = time.perf_counter()
@@ -97,21 +171,7 @@ class DesktopOverlay(QWidget):
         self._frame_count += 1
         self.update()
 
-    def _check_geometry_changes(self):
-        new_rect = self._query_virtual_rect()
-        if new_rect != self._cached_vrect:
-            self._cached_vrect = new_rect
-            self.setGeometry(new_rect)
-            self._particle_system.on_screen_resize(new_rect)
-            self._setup_z_order()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._apply_win32_styles()
-        self._setup_z_order()
-
     def _apply_win32_styles(self):
-        """Добавляет Win32-флаги прозрачности для ввода и отсутствия фокуса."""
         hwnd = int(self.winId())
         set_window_ex_style(
             hwnd,
@@ -120,25 +180,18 @@ class DesktopOverlay(QWidget):
         )
 
     def _setup_z_order(self):
-        """Размещает overlay над рабочим столом/иконками, но ниже обычных окон."""
         hwnd = int(self.winId())
-        # Основной путь: привязка к desktop z-order (без TOPMOST).
         if not attach_to_desktop(hwnd):
-            # Fallback: хотя бы убрать TOPMOST и опустить в низ обычного z-order.
-            user32.SetWindowPos(
-                hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
-            )
-            user32.SetWindowPos(
-                hwnd, HWND_BOTTOM, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
-            )
+            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+            user32.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Переходим из локальных координат виджета (0, 0) в виртуальные экранные координаты
+        # СБРАСЫВАЕМ DPI-МАСШТАБИРОВАНИЕ QT, ЧТОБЫ РИСОВАТЬ 1 В 1
+        painter.setTransform(QTransform())
+
         painter.translate(-self._cached_vrect.left(), -self._cached_vrect.top())
 
         if self._accumulation:
@@ -153,33 +206,25 @@ class DesktopOverlay(QWidget):
     def _draw_debug_info(self, painter):
         painter.setPen(QPen(QColor(255, 0, 0), 1))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        x, y, w, h = 10, 10, 320, 210
+        x, y, w, h = 10, 10, 350, 210
         painter.drawRect(x, y, w, h)
-
         painter.setPen(QColor(255, 255, 255))
         stats = self._particle_system.get_stats()
         accum_stats = self._accumulation.get_stats() if self._accumulation else {}
-
-        painter.drawText(x + 5, y + 18, "Winter Desktop (Debug)")
+        painter.drawText(x + 5, y + 18, "Winter Desktop (Physical Mode)")
         painter.drawText(x + 5, y + 36, f"Particles: {stats['total']} / {self._particle_system.max_particles}")
-        painter.drawText(x + 5, y + 54, f"Overlay: {self.geometry().width()}x{self.geometry().height()}")
-        painter.drawText(x + 5, y + 72, f"Taskbar: {self._detector.get_taskbar_rect()}")
+        painter.drawText(x + 5, y + 54, f"Overlay: {self._cached_vrect.width()}x{self._cached_vrect.height()}")
+        painter.drawText(x + 5, y + 72, f"Surfaces: {accum_stats.get('surfaces', 0)}")
         painter.drawText(x + 5, y + 90, f"Snow vol={accum_stats.get('total_volume', 0):.1f}")
 
     def closeEvent(self, event):
         self._anim_timer.stop()
         self._geometry_timer.stop()
-        if self._detector:
-            self._detector.cleanup()
+        if self._detector: self._detector.cleanup()
         super().closeEvent(event)
 
-    # ============================================================
-    # Публичный API для настроек и трея
-    # ============================================================
-
-    def is_paused(self) -> bool:
-        return self._paused
-
+    # Публичный API (без изменений)
+    def is_paused(self) -> bool: return self._paused
     def set_paused(self, paused: bool):
         self._paused = bool(paused)
         if self._paused:
@@ -203,10 +248,8 @@ class DesktopOverlay(QWidget):
         self._particle_system.update_config()
 
     def set_size_range(self, min_size: float, max_size: float):
-        s_min = float(min_size)
-        s_max = float(max_size)
-        if s_min > s_max:
-            s_max = s_min
+        s_min, s_max = float(min_size), float(max_size)
+        if s_min > s_max: s_max = s_min
         self._config.set('snowfall.flake_size_min', s_min)
         self._config.set('snowfall.flake_size_max', s_max)
         self._particle_system.update_config()
@@ -232,8 +275,7 @@ class DesktopOverlay(QWidget):
         self._particle_system.set_enabled(enabled)
         if self._accumulation:
             self._accumulation.enabled = enabled and bool(self._config.get('accumulation.enabled', True))
-            if not enabled:
-                self._accumulation.clear()
+            if not enabled: self._accumulation.clear()
         self._config.save()
         self.update()
 
@@ -242,27 +284,22 @@ class DesktopOverlay(QWidget):
         self._config.set('accumulation.enabled', enabled)
         if self._accumulation:
             self._accumulation.enabled = enabled and bool(self._config.get('enabled', True))
-            if not enabled:
-                self._accumulation.clear()
+            if not enabled: self._accumulation.clear()
         self._config.save()
         self.update()
 
     def set_melt_speed(self, value: float):
         self._config.set('accumulation.melt_speed', float(value))
-        if self._accumulation:
-            self._accumulation.update_config()
+        if self._accumulation: self._accumulation.update_config()
 
     def set_build_speed(self, value: float):
         self._config.set('accumulation.build_speed', float(value))
-        if self._accumulation:
-            self._accumulation.update_config()
+        if self._accumulation: self._accumulation.update_config()
 
     def set_max_height(self, value: int):
         self._config.set('accumulation.max_height', int(value))
-        if self._accumulation:
-            self._accumulation.update_config()
+        if self._accumulation: self._accumulation.update_config()
 
     def set_diffusion(self, value: float):
         self._config.set('accumulation.diffusion', float(value))
-        if self._accumulation:
-            self._accumulation.update_config()
+        if self._accumulation: self._accumulation.update_config()

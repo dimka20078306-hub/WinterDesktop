@@ -265,8 +265,25 @@ user32.GetShellWindow.restype = HWND
 # Helper functions
 # ============================================================
 
+# ============================================================
+# DPI Awareness Constants
+# ============================================================
+PROCESS_DPI_UNAWARE = 0
+PROCESS_SYSTEM_DPI_AWARE = 1
+PROCESS_PER_MONITOR_DPI_AWARE = 2
+PROCESS_PER_MONITOR_DPI_AWARE_V2 = 3
+
+MDT_EFFECTIVE_DPI = 0
+MDT_ANGULAR_DPI = 1
+MDT_RAW_DPI = 2
+
+
 def get_virtual_screen_rect() -> RECT:
-    """Returns virtual screen rectangle (all monitors)."""
+    """Returns virtual screen rectangle (all monitors) in PHYSICAL pixels.
+
+    NOTE: This uses GetSystemMetrics which returns physical pixels.
+    For LOGICAL coordinates, use get_virtual_screen_rect_logical() after QApplication is created.
+    """
     rect = RECT()
     rect.left = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
     rect.top = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
@@ -275,14 +292,95 @@ def get_virtual_screen_rect() -> RECT:
     return rect
 
 
-def get_monitor_rect(hwnd: HWND) -> RECT:
-    """Returns work area of monitor containing the window."""
-    monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+def get_virtual_screen_rect_logical() -> RECT:
+    """Returns virtual screen rectangle in LOGICAL coordinates using Qt screens.
+
+    This function should be called after QApplication is created.
+    Uses Qt screen geometries which are always in logical coordinates (96 DPI reference).
+    """
+    from PySide6.QtGui import QGuiApplication
+    left = 1000000
+    top = 1000000
+    right = -1000000
+    bottom = -1000000
+    for screen in QGuiApplication.screens():
+        geom = screen.geometry()
+        left = min(left, geom.left())
+        top = min(top, geom.top())
+        right = max(right, geom.right())
+        bottom = max(bottom, geom.bottom())
+    rect = RECT()
+    rect.left = left
+    rect.top = top
+    rect.right = right
+    rect.bottom = bottom
+    return rect
+
+
+def get_monitor_dpi(hwnd) -> tuple:
+    """Get DPI for the monitor containing the given window.
+    Returns (dpi_x, dpi_y, scale_factor) where scale_factor = dpi / 96.0
+    """
+    monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    dpi_x = UINT()
+    dpi_y = UINT()
+    shcore.GetDpiForMonitor(monitor, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))  # MDT_EFFECTIVE_DPI
+    scale = dpi_x.value / 96.0
+    return dpi_x.value, dpi_y.value, scale
+
+
+def get_monitor_rect_logical(hwnd: HWND) -> RECT:
+    """Returns work area of monitor containing the window in LOGICAL coordinates.
+
+    Converts from physical pixels to logical using monitor's DPI.
+    """
+    monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
     info = MONITORINFO()
     info.cbSize = ctypes.sizeof(MONITORINFO)
-    if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-        return info.rcWork
-    return RECT()
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return RECT()
+
+    # Get monitor DPI for conversion
+    dpi_x = UINT()
+    dpi_y = UINT()
+    shcore.GetDpiForMonitor(monitor, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+    scale = dpi_x.value / 96.0 if dpi_x.value > 0 else 1.0
+
+    if scale != 1.0:
+        w = info.rcWork
+        rect = RECT()
+        rect.left = int(round(w.left / scale))
+        rect.top = int(round(w.top / scale))
+        rect.right = int(round(w.right / scale))
+        rect.bottom = int(round(w.bottom / scale))
+        return rect
+
+    return info.rcWork
+
+
+def get_monitor_info_logical(hwnd: HWND) -> tuple:
+    """Returns (rcMonitor_logical, rcWork_logical, dpi_x, dpi_y, scale) for the monitor."""
+    monitor = user32.MonitorFromWindow(hwnd, 2)
+    info = MONITORINFO()
+    info.cbSize = ctypes.sizeof(MONITORINFO)
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return (RECT(), RECT(), 96, 96, 1.0)
+
+    dpi_x = UINT()
+    dpi_y = UINT()
+    shcore.GetDpiForMonitor(monitor, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+    scale = dpi_x.value / 96.0 if dpi_x.value > 0 else 1.0
+
+    if scale != 1.0:
+        m = info.rcMonitor
+        w = info.rcWork
+        m_logical = RECT(int(round(m.left/scale)), int(round(m.top/scale)),
+                        int(round(m.right/scale)), int(round(m.bottom/scale)))
+        w_logical = RECT(int(round(w.left/scale)), int(round(w.top/scale)),
+                        int(round(w.right/scale)), int(round(w.bottom/scale)))
+        return (m_logical, w_logical, dpi_x.value, dpi_y.value, scale)
+
+    return (info.rcMonitor, info.rcWork, dpi_x.value, dpi_y.value, 1.0)
 
 
 def set_window_ex_style(hwnd: HWND, add_flags: int = 0, remove_flags: int = 0) -> int:
@@ -348,7 +446,7 @@ def find_desktop_listview():
 
 
 def find_taskbar() -> HWND:
-    """Finds taskbar window. Windows 11: Shell_TrayWnd or TaskbarFrameHost"""
+    """Finds primary taskbar window. Windows 11: Shell_TrayWnd or TaskbarFrameHost"""
     tray = user32.FindWindowW("Shell_TrayWnd", None)
     if tray:
         return tray
@@ -367,6 +465,42 @@ def find_taskbar() -> HWND:
                 return tray
 
     return HWND(0)
+
+
+def find_all_taskbars() -> list:
+    """Finds all taskbar windows (primary + secondary monitors).
+    Returns list of HWNDs for Shell_TrayWnd and Shell_SecondaryTrayWnd."""
+    taskbars = []
+
+    # Primary taskbar
+    primary = user32.FindWindowW("Shell_TrayWnd", None)
+    if primary and is_window_valid(primary):
+        taskbars.append(primary)
+
+    # Secondary taskbars - enumerate all Shell_SecondaryTrayWnd windows
+    def enum_cb(hwnd, lparam):
+        class_name = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, class_name, 256)
+        if class_name.value == "Shell_SecondaryTrayWnd" and is_window_valid(hwnd):
+            taskbars.append(hwnd)
+        return True
+
+    EnumWindowsProc = ctypes.WINFUNCTYPE(BOOL, HWND, LPARAM)
+    user32.EnumWindows(EnumWindowsProc(enum_cb), 0)
+
+    # Also check for TaskbarFrameHost on secondary monitors (Windows 11 22H2+)
+    def enum_cb2(hwnd, lparam):
+        class_name = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, class_name, 256)
+        if class_name.value == "TaskbarFrameHost" and is_window_valid(hwnd):
+            # Avoid duplicates
+            if hwnd not in taskbars:
+                taskbars.append(hwnd)
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(enum_cb2), 0)
+
+    return taskbars
 
 
 def enum_child_windows(hwnd: HWND):
