@@ -18,14 +18,16 @@ from pathlib import Path
 try:
     import ctypes
     # Windows 10 1703+ / Windows 11: Per-Monitor DPI Awareness V2
-    # Use SetProcessDpiAwarenessContext with DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
-    # This is the modern API for V2; SetProcessDpiAwareness(3) is deprecated for V2.
+    # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+    user32 = ctypes.windll.user32
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
-    result = ctypes.windll.user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    result = user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
     if not result:
         # Fallback to Per-Monitor V1 context (-3)
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = ctypes.c_void_p(-3)
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)
+        user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)
 except Exception:
     try:
         # Legacy fallback for older Windows (SetProcessDpiAwareness)
@@ -76,7 +78,7 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Winter Desktop")
-    app.setApplicationVersion("1.0.0")
+    app.setApplicationVersion("1.1.0")
     app.setOrganizationName("WinterDesktop")
 
     # Настройка логирования
@@ -90,13 +92,27 @@ def main():
     # Log DPI awareness info using modern context API
     try:
         import ctypes
-        # Modern context API
-        ctx = ctypes.windll.user32.GetThreadDpiAwarenessContext()
-        awareness = ctypes.windll.user32.GetAwarenessFromDpiAwarenessContext(ctx)
-        # Map awareness values to names
-        awareness_names = {0: "Unaware", 1: "System", 2: "Per-Monitor V1", 3: "Per-Monitor V2"}
-        # Also log the raw context value for debugging
-        logger.info(f"Process DPI Awareness (modern): {awareness_names.get(awareness, 'Unknown')} ({awareness}), Thread Context: 0x{ctx:X}")
+        u32 = ctypes.windll.user32
+        u32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        u32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+        u32.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u32.AreDpiAwarenessContextsEqual.restype = ctypes.c_bool
+
+        ctx = u32.GetThreadDpiAwarenessContext()
+        awareness = u32.GetAwarenessFromDpiAwarenessContext(ctx)
+        if u32.AreDpiAwarenessContextsEqual(ctx, ctypes.c_void_p(-4)):
+            ctx_label = "Per-Monitor V2"
+        elif u32.AreDpiAwarenessContextsEqual(ctx, ctypes.c_void_p(-3)):
+            ctx_label = "Per-Monitor V1"
+        elif u32.AreDpiAwarenessContextsEqual(ctx, ctypes.c_void_p(-2)):
+            ctx_label = "System"
+        elif u32.AreDpiAwarenessContextsEqual(ctx, ctypes.c_void_p(-1)):
+            ctx_label = "Unaware"
+        else:
+            awareness_names = {0: "Unaware", 1: "System", 2: "Per-Monitor"}
+            ctx_label = awareness_names.get(awareness, "Unknown")
+        logger.info(f"Process DPI Awareness (modern): {ctx_label} ({awareness}), Thread Context: 0x{ctx:X}")
     except Exception as e:
         logger.warning(f"Could not determine DPI awareness: {e}")
         # Fallback to legacy API

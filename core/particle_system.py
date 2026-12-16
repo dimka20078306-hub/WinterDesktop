@@ -1,5 +1,5 @@
 """
-Система частиц снегопада. Работает в физических координатах.
+Система частиц снегопада. Работает в логических (DPI-независимых) координатах экрана.
 """
 
 import math
@@ -11,7 +11,6 @@ from PySide6.QtCore import Qt, QRect
 
 from core.config import ConfigManager
 from core.snow_accumulation import SnowAccumulation
-from windows.desktop_detector import DesktopDetector
 
 
 class FlakeType:
@@ -211,7 +210,15 @@ class WindField:
 
 
 class ParticleSystem:
-    def __init__(self, screen_rect, config: ConfigManager, detector=None, accumulation=None):
+    def __init__(
+        self,
+        screen_rect,
+        config: ConfigManager,
+        detector=None,
+        accumulation=None,
+        wind: Optional[WindField] = None,
+        wind_offset: Tuple[float, float] = (0.0, 0.0),
+    ):
         self.screen_rect = screen_rect
         self.config = config
         self.detector = detector
@@ -226,16 +233,29 @@ class ParticleSystem:
 
         self.particles: List[Snowflake] = []
         self.particles_by_type: Dict[int, List[Snowflake]] = {FlakeType.LIGHT: [], FlakeType.CLASSIC: [], FlakeType.HEAVY: [], FlakeType.NEEDLE: []}
-        self.wind = WindField(screen_rect.width(), screen_rect.height(), config)
+        self._owns_wind = wind is None
+        self.wind = wind if wind is not None else WindField(screen_rect.width(), screen_rect.height(), config)
+        self._wind_offset_x, self._wind_offset_y = float(wind_offset[0]), float(wind_offset[1])
 
         self.spawn_timer, self.target_spawn_rate = 0.0, 0.0
         self.effective_max_particles = self.max_particles
         self._recalc_spawn_rate()
         if self.enabled and self.intensity > 0: self._warm_up()
 
+    def set_wind_offset(self, offset_x: float, offset_y: float):
+        self._wind_offset_x = float(offset_x)
+        self._wind_offset_y = float(offset_y)
+
     def _recalc_spawn_rate(self):
-        self.target_spawn_rate = 80.0 * max(0.0, self.intensity)
-        self.effective_max_particles = 0 if self.intensity <= 0 else max(1, int(self.max_particles * min(1.0, self.intensity * 1.25)))
+        w = max(1.0, float(self.screen_rect.width()))
+        h = max(1.0, float(self.screen_rect.height()))
+        # Нормируем поток и плотность снега под логический размер монитора (база: 1920x1080 DIP),
+        # чтобы при любом DPI-масштабе скорость накопления и плотность на единицу площади совпадали.
+        width_scale = max(0.25, w / 1920.0)
+        area_scale = max(0.25, min(4.0, (w * h) / (1920.0 * 1080.0)))
+        self.target_spawn_rate = 80.0 * max(0.0, self.intensity) * width_scale
+        scaled_max = max(1, int(round(self.max_particles * area_scale)))
+        self.effective_max_particles = 0 if self.intensity <= 0 else max(1, int(scaled_max * min(1.0, self.intensity * 1.25)))
 
     def _warm_up(self):
         for _ in range(int(self.effective_max_particles * 0.65)):
@@ -247,13 +267,16 @@ class ParticleSystem:
         self.max_particles = int(self.config.get('performance.max_particles', 400))
         self.intensity = float(self.config.get('snowfall.intensity', 0.6))
         s_min, s_max = float(self.config.get('snowfall.flake_size_min', 1.5)), float(self.config.get('snowfall.flake_size_max', 6.0))
-        self.size_min, self.size_max = max(0.5, min(s_min, s_max)), max(self.size_min, s_max)
+        new_min = max(0.5, min(s_min, s_max))
+        new_max = max(new_min, s_max)
+        self.size_min, self.size_max = new_min, new_max
         self.speed_mult = float(self.config.get('snowfall.fall_speed_multiplier', 1.0))
 
-        self.wind.base_strength = float(self.config.get('snowfall.wind_strength', 0.3))
-        self.wind.set_direction_mode(self.config.get('snowfall.wind_direction', 'random'))
-        self.wind.gust_frequency = float(self.config.get('snowfall.gust_frequency', 0.02))
-        self.wind.gust_max_strength = float(self.config.get('snowfall.gust_strength', 1.5))
+        if self._owns_wind:
+            self.wind.base_strength = float(self.config.get('snowfall.wind_strength', 0.3))
+            self.wind.set_direction_mode(self.config.get('snowfall.wind_direction', 'random'))
+            self.wind.gust_frequency = float(self.config.get('snowfall.gust_frequency', 0.02))
+            self.wind.gust_max_strength = float(self.config.get('snowfall.gust_strength', 1.5))
         self._recalc_spawn_rate()
 
         if old_min != self.size_min or old_max != self.size_max:
@@ -270,7 +293,8 @@ class ParticleSystem:
 
     def update(self, dt: float):
         if dt <= 0: return
-        self.wind.update(dt)
+        if self._owns_wind:
+            self.wind.update(dt)
         if self.accumulation: self.accumulation.step(dt)
 
         if self.enabled and self.target_spawn_rate > 0 and self.effective_max_particles > 0:
@@ -296,7 +320,7 @@ class ParticleSystem:
 
     def _update_particle(self, flake: Snowflake, dt: float, vleft: float, vtop: float, vright: float, vbottom: float) -> bool:
         flake.age += dt
-        wx, wy = self.wind.get_wind_at(flake.x, flake.y)
+        wx, wy = self.wind.get_wind_at(flake.x + self._wind_offset_x, flake.y + self._wind_offset_y)
         flake.sway_phase += flake.sway_speed * dt * 60.0
         sway = flake.sway_amplitude * math.sin(flake.sway_phase)
 
@@ -318,7 +342,7 @@ class ParticleSystem:
         return flake.y > vbottom + margin or flake.y < vtop - margin or flake.age > flake.max_age
 
     def _check_collision(self, flake: Snowflake, vbottom: float) -> bool:
-        """Проверяет столкновение с поверхностью сугробов (физические координаты)."""
+        """Проверяет столкновение с поверхностью сугробов (логические координаты)."""
         flake_bottom = flake.y + flake.size
 
         # Берем Y-координату поверхности напрямую из accumulation
@@ -414,13 +438,29 @@ class ParticleSystem:
         return {'total': len(self.particles), 'by_type': {k: len(v) for k, v in self.particles_by_type.items()}}
 
     def on_screen_resize(self, new_rect, taskbar_rects=None):
+        old_rect = self.screen_rect
         self.screen_rect = new_rect
-        self.wind.width, self.wind.height = max(1, new_rect.width()), max(1, new_rect.height())
+        if self._owns_wind:
+            self.wind.width, self.wind.height = max(1, new_rect.width()), max(1, new_rect.height())
         if self.accumulation:
             self.accumulation.on_screen_resize(new_rect, taskbar_rects)
-        vleft, vtop, vright, vbottom = new_rect.left(), new_rect.top(), new_rect.right(), new_rect.bottom()
+        self._recalc_spawn_rate()
+
+        old_w = max(1.0, float(old_rect.width()))
+        old_h = max(1.0, float(old_rect.height()))
+        new_w = max(1.0, float(new_rect.width()))
+        new_h = max(1.0, float(new_rect.height()))
+        vleft, vtop = float(new_rect.left()), float(new_rect.top())
+        old_left, old_top = float(old_rect.left()), float(old_rect.top())
+
         for flake in self.particles:
-            flake.x, flake.y = random.uniform(vleft, vright), random.uniform(vtop, vbottom)
+            flake.x = vleft + ((flake.x - old_left) / old_w) * new_w
+            flake.y = vtop + ((flake.y - old_top) / old_h) * new_h
+
+        while len(self.particles) > self.effective_max_particles:
+            oldest = max(self.particles, key=lambda p: p.age)
+            self.particles.remove(oldest)
+            self.particles_by_type[oldest.flake_type].remove(oldest)
 
     def set_enabled(self, enabled: bool):
         self.enabled = bool(enabled)

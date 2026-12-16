@@ -1,10 +1,11 @@
 """
 Система накопления снега (1D профиль сугробов на верхнем крае панели задач / нижней границе экрана).
+Работает в логических (DPI-независимых) координатах монитора:
 - Накопление небольших сугробов на верхнем крае панели задач
 - Массосохраняющая диффузия (плавное растекание в соседние ячейки)
 - Плавное таяние со временем
 - Сглаженный рендеринг через QPainterPath (квадратичные кривые Безье)
-- Поддержка нескольких поверхностей (таскбаров на разных мониторах)
+- Пропорциональное сохранение сугробов при изменении масштаба/размера экрана
 """
 
 import math
@@ -119,31 +120,50 @@ class SnowAccumulation:
             if same:
                 return
 
-        # Сохраняем старый снег для переноса
+        # Переносим старый снег (в том числе с ресемплингом при смене DPI/масштаба)
         old_surfaces = self.surfaces
         self.surfaces = []
+        used_old = set()
 
         for rect in valid_rects:
             new_left = float(rect.left())
             new_width = float(max(1, rect.width()))
             new_y = float(rect.top() + 1)
 
-            # Ищем старую поверхность с похожей геометрией для переноса снега
             matched_surf = None
-            for old_surf in old_surfaces:
-                if abs(old_surf.left - new_left) < self.cell_size * 2 and abs(old_surf.width - new_width) < self.cell_size * 2:
-                    matched_surf = old_surf
-                    break
+            if len(old_surfaces) == 1 and len(valid_rects) == 1 and 0 not in used_old:
+                matched_surf = old_surfaces[0]
+                used_old.add(0)
+            else:
+                best_score = float('inf')
+                best_idx = -1
+                for idx, old_surf in enumerate(old_surfaces):
+                    if idx in used_old:
+                        continue
+                    score = abs(old_surf.left - new_left) + abs(old_surf.width - new_width)
+                    if score < best_score:
+                        best_score = score
+                        best_idx = idx
+                if best_idx >= 0:
+                    matched_surf = old_surfaces[best_idx]
+                    used_old.add(best_idx)
 
             new_surf = self._create_surface(new_left, new_width, new_y)
 
-            # Переносим накопленный снег
-            if matched_surf:
-                for c in range(new_surf.cols):
-                    world_x = new_left + c * self.cell_size
-                    old_c = int((world_x - matched_surf.left) // self.cell_size)
-                    if 0 <= old_c < matched_surf.cols:
-                        new_surf.heights[c] = matched_surf.heights[old_c]
+            if matched_surf and matched_surf.cols > 0:
+                if matched_surf.cols == new_surf.cols and abs(matched_surf.left - new_left) < 1.0:
+                    new_surf.heights = matched_surf.heights[:]
+                else:
+                    for c in range(new_surf.cols):
+                        u = (c + 0.5) / new_surf.cols
+                        old_f = u * matched_surf.cols - 0.5
+                        c0 = max(0, min(matched_surf.cols - 1, int(math.floor(old_f))))
+                        c1 = max(0, min(matched_surf.cols - 1, c0 + 1))
+                        frac = max(0.0, min(1.0, old_f - c0))
+                        new_surf.heights[c] = (
+                            matched_surf.heights[c0] * (1.0 - frac)
+                            + matched_surf.heights[c1] * frac
+                        )
 
             self.surfaces.append(new_surf)
 
@@ -197,9 +217,9 @@ class SnowAccumulation:
                     surf._cache_valid = False
             return
 
-        changed = False
-
         for surf in self.surfaces:
+            surf_changed = False
+
             # 1. Диффузия с сохранением массы (включая растекание в пустые ячейки)
             if self.diffusion > 0:
                 # Коэффициент устойчивости для явной 1D схемы <= 0.45
@@ -212,7 +232,7 @@ class SnowAccumulation:
                             flux = diff * alpha * 0.5
                             new_heights[i] -= flux
                             new_heights[i + 1] += flux
-                            changed = True
+                            surf_changed = True
                     surf.heights = new_heights
 
             # 2. Таяние со временем (сугробы постепенно исчезают)
@@ -224,9 +244,9 @@ class SnowAccumulation:
                         # Плавная линейно-пропорциональная убыль до полного исчезновения
                         nh = h - melt_linear - h * (self.melt_speed * 0.04 * dt)
                         surf.heights[i] = nh if nh > 0.02 else 0.0
-                        changed = True
+                        surf_changed = True
 
-            if changed:
+            if surf_changed:
                 surf._cache_valid = False
 
     def get_height_at(self, x: float, y: float = 0.0) -> float:
@@ -274,7 +294,7 @@ class SnowAccumulation:
                     cy = base_y - surf.heights[c]
                     pts.append(QPointF(cx, cy))
 
-                right_x = surf.left + min(n, end + 2) * self.cell_size
+                right_x = min(surf.left + surf.width, surf.left + min(n, end + 2) * self.cell_size)
                 pts.append(QPointF(right_x, base_y))
 
                 path = QPainterPath()

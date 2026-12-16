@@ -317,10 +317,10 @@ class DesktopDetector:
                     ):
                         top_left = wintypes.POINT(rect_struct.left, rect_struct.top)
                         user32.ClientToScreen(self._listview_hwnd, ctypes.byref(top_left))
-                        screen_rect = QRect(
+                        screen_rect = self._physical_to_logical_rect(
                             top_left.x, top_left.y,
                             rect_struct.right - rect_struct.left,
-                            rect_struct.bottom - rect_struct.top
+                            rect_struct.bottom - rect_struct.top,
                         )
                         if screen_rect.width() > 4 and screen_rect.height() > 4:
                             new_rects.append(screen_rect)
@@ -339,10 +339,30 @@ class DesktopDetector:
                     ):
                         top_left = wintypes.POINT(point_struct.x, point_struct.y)
                         user32.ClientToScreen(self._listview_hwnd, ctypes.byref(top_left))
-                        screen_rect = QRect(top_left.x, top_left.y, 76, 76)
+                        screen_rect = self._physical_to_logical_rect(top_left.x, top_left.y, 76, 76)
                         new_rects.append(screen_rect)
 
         self._icons_rects = new_rects
+
+    @staticmethod
+    def _physical_to_logical_rect(x: int, y: int, w: int, h: int) -> QRect:
+        """Конвертирует физический Win32 RECT иконки в логические координаты соответствующего монитора."""
+        pt = wintypes.POINT(x, y)
+        monitor = user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        dpi_x = wintypes.UINT()
+        dpi_y = wintypes.UINT()
+        scale = 1.0
+        if monitor and shcore.GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, ctypes.byref(dpi_x), ctypes.byref(dpi_y)) == 0:
+            if dpi_x.value > 0:
+                scale = dpi_x.value / 96.0
+        if scale == 1.0:
+            return QRect(x, y, w, h)
+        return QRect(
+            int(round(x / scale)),
+            int(round(y / scale)),
+            max(1, int(round(w / scale))),
+            max(1, int(round(h / scale))),
+        )
 
     def update(self, force: bool = False):
         import time

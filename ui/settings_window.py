@@ -241,7 +241,7 @@ class SettingsWindow(QDialog):
 
         layout.addSpacing(12)
         info = QLabel(
-            "Winter Desktop v1.0\n"
+            "Winter Desktop v1.1.0\n"
             "Снегопад и сугробы на панели задач Windows 11\n\n"
             "Подсказки:\n"
             "• Увеличьте «Скорость таяния», чтобы сугробы исчезали быстрее\n"
@@ -324,9 +324,7 @@ class SettingsWindow(QDialog):
         self._queue_change("snowfall.flake_size_max", float(value))
 
     def _clear_drifts(self):
-        if self._overlay._accumulation:
-            self._overlay._accumulation.clear()
-            self._overlay.update()
+        self._overlay.clear_accumulation()
 
     def _apply_winter_style(self):
         self.setStyleSheet("""

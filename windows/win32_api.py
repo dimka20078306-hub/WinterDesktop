@@ -260,6 +260,18 @@ user32.GetDesktopWindow.restype = HWND
 user32.GetShellWindow.argtypes = []
 user32.GetShellWindow.restype = HWND
 
+try:
+    user32.SetProcessDpiAwarenessContext.argtypes = [LPVOID]
+    user32.SetProcessDpiAwarenessContext.restype = BOOL
+    user32.GetThreadDpiAwarenessContext.argtypes = []
+    user32.GetThreadDpiAwarenessContext.restype = LPVOID
+    user32.GetAwarenessFromDpiAwarenessContext.argtypes = [LPVOID]
+    user32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+    user32.AreDpiAwarenessContextsEqual.argtypes = [LPVOID, LPVOID]
+    user32.AreDpiAwarenessContextsEqual.restype = BOOL
+except AttributeError:
+    pass
+
 
 # ============================================================
 # Helper functions
@@ -584,7 +596,7 @@ def _ensure_worker_w() -> HWND:
     return progman
 
 
-def attach_to_desktop(hwnd: HWND) -> bool:
+def attach_to_desktop(hwnd: HWND, peer_hwnds: set = None) -> bool:
     """
     Place overlay in desktop z-order: above desktop/icons, below normal application windows.
     No topmost flag, no window tracking.
@@ -609,11 +621,19 @@ def attach_to_desktop(hwnd: HWND) -> bool:
     )
 
     if progman and is_window_valid(progman):
-        # Insert just above Progman: place hwnd after the window currently above Progman.
-        prev = user32.GetWindow(progman, GW_HWNDPREV)
-        if prev == hwnd:
-            # Already directly above Progman.
-            return True
+        # Walk upwards from Progman across peer overlay HWNDs to avoid ping-ponging
+        # between per-monitor overlay windows that all sit right above Progman.
+        cursor = progman
+        prev = user32.GetWindow(cursor, GW_HWNDPREV)
+        while prev:
+            if prev == hwnd:
+                return True
+            if peer_hwnds and prev in peer_hwnds:
+                cursor = prev
+                prev = user32.GetWindow(cursor, GW_HWNDPREV)
+            else:
+                break
+
         insert_after = prev if prev else HWND_BOTTOM
         user32.SetWindowPos(
             hwnd, insert_after, 0, 0, 0, 0,
