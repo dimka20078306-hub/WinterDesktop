@@ -112,6 +112,7 @@ class DesktopDetector:
         self._taskbar_hwnds: List[int] = []    # HWNDs таскбаров
         self._listview_hwnd = 0
         self._icons_rects: List[QRect] = []
+        self._physical_icons_rects: List[QRect] = []
         self._icons_valid = False
         self._last_update_time = 0
 
@@ -266,12 +267,19 @@ class DesktopDetector:
             self._listview_hwnd = listview or 0
             if not self._listview_hwnd or not is_window_valid(self._listview_hwnd):
                 self._icons_rects = []
+                self._physical_icons_rects = []
                 return
+
+        if not user32.IsWindowVisible(self._listview_hwnd):
+            self._icons_rects = []
+            self._physical_icons_rects = []
+            return
 
         if not self._explorer_handle or not self._remote_rect_addr:
             self._init_explorer_process()
             if not self._explorer_handle or not self._remote_rect_addr:
                 self._icons_rects = []
+                self._physical_icons_rects = []
                 return
 
         item_count = ULONG_PTR(0)
@@ -281,14 +289,17 @@ class DesktopDetector:
         )
         if not ok:
             self._icons_rects = []
+            self._physical_icons_rects = []
             return
 
         count = int(item_count.value)
         if count <= 0:
             self._icons_rects = []
+            self._physical_icons_rects = []
             return
 
         new_rects = []
+        new_phys_rects = []
         rect_struct = RECT()
         point_struct = POINT()
         msg_result = ULONG_PTR(0)
@@ -317,13 +328,11 @@ class DesktopDetector:
                     ):
                         top_left = wintypes.POINT(rect_struct.left, rect_struct.top)
                         user32.ClientToScreen(self._listview_hwnd, ctypes.byref(top_left))
-                        screen_rect = self._physical_to_logical_rect(
-                            top_left.x, top_left.y,
-                            rect_struct.right - rect_struct.left,
-                            rect_struct.bottom - rect_struct.top,
-                        )
-                        if screen_rect.width() > 4 and screen_rect.height() > 4:
-                            new_rects.append(screen_rect)
+                        pw = rect_struct.right - rect_struct.left
+                        ph = rect_struct.bottom - rect_struct.top
+                        if pw > 4 and ph > 4:
+                            new_phys_rects.append(QRect(top_left.x, top_left.y, pw, ph))
+                            new_rects.append(self._physical_to_logical_rect(top_left.x, top_left.y, pw, ph))
                             got_rect = True
 
             if not got_rect:
@@ -339,10 +348,28 @@ class DesktopDetector:
                     ):
                         top_left = wintypes.POINT(point_struct.x, point_struct.y)
                         user32.ClientToScreen(self._listview_hwnd, ctypes.byref(top_left))
-                        screen_rect = self._physical_to_logical_rect(top_left.x, top_left.y, 76, 76)
-                        new_rects.append(screen_rect)
+                        new_phys_rects.append(QRect(top_left.x, top_left.y, 76, 76))
+                        new_rects.append(self._physical_to_logical_rect(top_left.x, top_left.y, 76, 76))
 
+        self._physical_icons_rects = new_phys_rects
         self._icons_rects = new_rects
+
+    def get_physical_icons_rects(self) -> List[QRect]:
+        return list(self._physical_icons_rects)
+
+    def update_icons_only(self, force: bool = False) -> bool:
+        """Обновляет только прямоугольники иконок рабочего стола; возвращает True если изменились."""
+        import time
+        now = time.time() * 1000
+        if not force and not self._force_update_on_next:
+            if now - self._last_update_time < self._update_interval_ms:
+                return False
+        self._last_update_time = now
+        self._force_update_on_next = False
+        old_phys = list(self._physical_icons_rects)
+        self._update_icons_rects()
+        self._icons_valid = len(self._physical_icons_rects) > 0
+        return old_phys != self._physical_icons_rects
 
     @staticmethod
     def _physical_to_logical_rect(x: int, y: int, w: int, h: int) -> QRect:

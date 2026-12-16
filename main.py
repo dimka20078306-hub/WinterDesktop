@@ -78,7 +78,7 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Winter Desktop")
-    app.setApplicationVersion("1.1.0")
+    app.setApplicationVersion("1.4.0")
     app.setOrganizationName("WinterDesktop")
 
     # Настройка логирования

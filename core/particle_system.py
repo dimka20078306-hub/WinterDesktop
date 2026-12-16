@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt, QRect
 
 from core.config import ConfigManager
 from core.snow_accumulation import SnowAccumulation
+from core.snow_dust import SnowDustEmitter
 
 
 class FlakeType:
@@ -209,6 +210,65 @@ class WindField:
         return (bx + spatial_x + gust_x, by + spatial_y + gust_y)
 
 
+class SnowfallModulator:
+    """Плавная модуляция интенсивности снегопада (периодические волны + редкие снежные заряды)."""
+
+    def __init__(self, config: ConfigManager):
+        self.config = config
+        self.enabled = bool(config.get('effects.variable_intensity', True))
+        self.time = random.uniform(0.0, 50.0)
+        self.current_factor = 1.0
+
+        self.flurry_active = False
+        self.flurry_timer = 0.0
+        self.flurry_duration = 0.0
+        self.flurry_peak = 0.0
+        self.flurry_cooldown = random.uniform(22.0, 48.0)
+
+    def update_config(self):
+        self.enabled = bool(self.config.get('effects.variable_intensity', True))
+        if not self.enabled:
+            self.flurry_active = False
+            self.flurry_timer = 0.0
+
+    def update(self, dt: float):
+        if dt <= 0:
+            return
+        self.time += dt
+
+        if not self.enabled:
+            self.current_factor += (1.0 - self.current_factor) * min(1.0, dt * 1.2)
+            return
+
+        # Плавные периодические колебания (гуще / слабее)
+        wave = 0.24 * math.sin(self.time * 0.14) + 0.12 * math.sin(self.time * 0.061 + 1.3)
+
+        flurry_boost = 0.0
+        if self.flurry_active:
+            self.flurry_timer -= dt
+            if self.flurry_timer <= 0.0:
+                self.flurry_active = False
+                self.flurry_cooldown = random.uniform(28.0, 60.0)
+            elif self.flurry_duration > 0.0:
+                progress = 1.0 - max(0.0, self.flurry_timer) / self.flurry_duration
+                envelope = 0.5 * (1.0 - math.cos(2.0 * math.pi * progress))
+                flurry_boost = self.flurry_peak * envelope
+        else:
+            self.flurry_cooldown -= dt
+            if self.flurry_cooldown <= 0.0:
+                if random.random() < 0.35 * dt:
+                    self.flurry_active = True
+                    self.flurry_duration = random.uniform(8.0, 15.0)
+                    self.flurry_timer = self.flurry_duration
+                    self.flurry_peak = random.uniform(0.45, 0.85)
+
+        target = max(0.35, min(1.95, 1.0 + wave + flurry_boost))
+        self.current_factor += (target - self.current_factor) * min(1.0, dt * 0.75)
+
+    def get_factor(self) -> float:
+        return self.current_factor if self.enabled else 1.0
+
+
 class ParticleSystem:
     def __init__(
         self,
@@ -218,11 +278,14 @@ class ParticleSystem:
         accumulation=None,
         wind: Optional[WindField] = None,
         wind_offset: Tuple[float, float] = (0.0, 0.0),
+        extra_collision_cb=None,
+        modulator: Optional[SnowfallModulator] = None,
     ):
         self.screen_rect = screen_rect
         self.config = config
         self.detector = detector
         self.accumulation = accumulation
+        self._extra_collision_cb = extra_collision_cb
 
         self.enabled = bool(config.get('enabled', True))
         self.max_particles = int(config.get('performance.max_particles', 400))
@@ -230,6 +293,7 @@ class ParticleSystem:
         self.size_min = float(config.get('snowfall.flake_size_min', 1.5))
         self.size_max = float(config.get('snowfall.flake_size_max', 6.0))
         self.speed_mult = float(config.get('snowfall.fall_speed_multiplier', 1.0))
+        self.snow_dust_enabled = bool(config.get('effects.snow_dust', True))
 
         self.particles: List[Snowflake] = []
         self.particles_by_type: Dict[int, List[Snowflake]] = {FlakeType.LIGHT: [], FlakeType.CLASSIC: [], FlakeType.HEAVY: [], FlakeType.NEEDLE: []}
@@ -237,8 +301,14 @@ class ParticleSystem:
         self.wind = wind if wind is not None else WindField(screen_rect.width(), screen_rect.height(), config)
         self._wind_offset_x, self._wind_offset_y = float(wind_offset[0]), float(wind_offset[1])
 
+        self._owns_modulator = modulator is None
+        self.modulator = modulator if modulator is not None else SnowfallModulator(config)
+        self.dust_emitter = SnowDustEmitter(max_particles=110)
+
         self.spawn_timer, self.target_spawn_rate = 0.0, 0.0
         self.effective_max_particles = self.max_particles
+        self._width_scale = 1.0
+        self._scaled_max = self.max_particles
         self._recalc_spawn_rate()
         if self.enabled and self.intensity > 0: self._warm_up()
 
@@ -251,11 +321,11 @@ class ParticleSystem:
         h = max(1.0, float(self.screen_rect.height()))
         # Нормируем поток и плотность снега под логический размер монитора (база: 1920x1080 DIP),
         # чтобы при любом DPI-масштабе скорость накопления и плотность на единицу площади совпадали.
-        width_scale = max(0.25, w / 1920.0)
+        self._width_scale = max(0.25, w / 1920.0)
         area_scale = max(0.25, min(4.0, (w * h) / (1920.0 * 1080.0)))
-        self.target_spawn_rate = 80.0 * max(0.0, self.intensity) * width_scale
-        scaled_max = max(1, int(round(self.max_particles * area_scale)))
-        self.effective_max_particles = 0 if self.intensity <= 0 else max(1, int(scaled_max * min(1.0, self.intensity * 1.25)))
+        self._scaled_max = max(1, int(round(self.max_particles * area_scale)))
+        self.target_spawn_rate = 80.0 * max(0.0, self.intensity) * self._width_scale
+        self.effective_max_particles = 0 if self.intensity <= 0 else max(1, int(self._scaled_max * min(1.0, self.intensity * 1.25)))
 
     def _warm_up(self):
         for _ in range(int(self.effective_max_particles * 0.65)):
@@ -271,6 +341,11 @@ class ParticleSystem:
         new_max = max(new_min, s_max)
         self.size_min, self.size_max = new_min, new_max
         self.speed_mult = float(self.config.get('snowfall.fall_speed_multiplier', 1.0))
+        self.snow_dust_enabled = bool(self.config.get('effects.snow_dust', True))
+        if not self.snow_dust_enabled:
+            self.dust_emitter.clear()
+        if self._owns_modulator:
+            self.modulator.update_config()
 
         if self._owns_wind:
             self.wind.base_strength = float(self.config.get('snowfall.wind_strength', 0.3))
@@ -295,15 +370,44 @@ class ParticleSystem:
         if dt <= 0: return
         if self._owns_wind:
             self.wind.update(dt)
+        if self._owns_modulator:
+            self.modulator.update(dt)
         if self.accumulation: self.accumulation.step(dt)
 
-        if self.enabled and self.target_spawn_rate > 0 and self.effective_max_particles > 0:
+        mod_factor = self.modulator.get_factor() if self.modulator else 1.0
+        eff_intensity = max(0.0, self.intensity * mod_factor)
+        current_spawn_rate = 80.0 * eff_intensity * self._width_scale
+        burst_cap = max(1, int(round(self._scaled_max * max(1.0, min(1.5, mod_factor)))))
+        current_max = 0 if eff_intensity <= 0 else min(burst_cap, max(1, int(self._scaled_max * min(1.5, eff_intensity * 1.25))))
+
+        if self.enabled and current_spawn_rate > 0 and current_max > 0:
             self.spawn_timer += dt
-            spawn_interval = 1.0 / self.target_spawn_rate
-            while self.spawn_timer >= spawn_interval and len(self.particles) < self.effective_max_particles:
+            spawn_interval = 1.0 / current_spawn_rate
+            while self.spawn_timer >= spawn_interval and len(self.particles) < current_max:
                 self._spawn_particle(random_y=False)
                 self.spawn_timer -= spawn_interval
             if self.spawn_timer > spawn_interval: self.spawn_timer = spawn_interval
+
+        # Снежная пыль (позёмка) с сугробов при сильном ветре
+        def _sample_dust():
+            if not self.accumulation:
+                return None
+            pt = self.accumulation.sample_dust_point()
+            if pt is None:
+                return None
+            wx, wy = self.wind.get_wind_at(pt[0] + self._wind_offset_x, pt[1] + self._wind_offset_y)
+            return (pt[0], pt[1], wx, wy, 1.0)
+
+        def _wind_at(x: float, y: float):
+            wx, wy = self.wind.get_wind_at(x + self._wind_offset_x, y + self._wind_offset_y)
+            return (wx, wy, 1.0)
+
+        self.dust_emitter.update(
+            dt,
+            enabled=self.enabled and self.snow_dust_enabled,
+            sample_provider=_sample_dust,
+            wind_provider=_wind_at,
+        )
 
         vleft, vtop, vright, vbottom = self.screen_rect.left(), self.screen_rect.top(), self.screen_rect.right(), self.screen_rect.bottom()
         to_remove = []
@@ -327,12 +431,13 @@ class ParticleSystem:
         flake.vx = wx * flake.wind_sensitivity + sway * 0.5
         flake.vy = max(0.2, flake.base_vy + wy * flake.wind_sensitivity * 0.2) * self.speed_mult
 
+        prev_y = flake.y
         flake.x += flake.vx * dt * 60.0
         flake.y += flake.vy * dt * 60.0
         flake.rotation = (flake.rotation + flake.rotation_speed * dt) % 360.0
 
-        # Проверка столкновения (в физических координатах)
-        if self._check_collision(flake, vbottom):
+        # Проверка столкновения (в логических координатах)
+        if self._check_collision(flake, vbottom, prev_y=prev_y):
             return True
 
         margin = 60
@@ -341,21 +446,22 @@ class ParticleSystem:
 
         return flake.y > vbottom + margin or flake.y < vtop - margin or flake.age > flake.max_age
 
-    def _check_collision(self, flake: Snowflake, vbottom: float) -> bool:
-        """Проверяет столкновение с поверхностью сугробов (логические координаты)."""
-        flake_bottom = flake.y + flake.size
+    def _check_collision(self, flake: Snowflake, vbottom: float, prev_y: Optional[float] = None) -> bool:
+        """Проверяет столкновение с поверхностью сугробов (окна + ярлыки + таскбар) в логических координатах."""
+        if prev_y is None:
+            prev_y = flake.y
+        new_bottom = flake.y + flake.size
+        prev_bottom = prev_y + flake.size
+        mass = flake.size * flake.base_alpha * 0.45
 
-        # Берем Y-координату поверхности напрямую из accumulation
-        surface_y = self.accumulation.get_surface_y_at(flake.x) if self.accumulation else float(vbottom + 1)
-        snow_height = self.accumulation.get_height_at(flake.x) if self.accumulation else 0.0
-        ground_y = surface_y - snow_height
+        if self._extra_collision_cb is not None:
+            if self._extra_collision_cb(flake.x, prev_y, flake.y, flake.size, mass):
+                return True
 
-        if flake_bottom >= ground_y:
-            if self.accumulation:
-                mass = flake.size * flake.base_alpha * 0.45
-                self.accumulation.add_snow(flake.x, surface_y, mass)
-            return True
-        return False
+        if self.accumulation:
+            return self.accumulation.check_collision_and_add(flake.x, prev_bottom, new_bottom, mass)
+
+        return new_bottom >= float(vbottom + 1)
 
     def _spawn_particle(self, random_y: bool = False):
         vleft, vtop, vright, vbottom = self.screen_rect.left(), self.screen_rect.top(), self.screen_rect.right(), self.screen_rect.bottom()
@@ -400,6 +506,7 @@ class ParticleSystem:
         self.particles_by_type[flake.flake_type].append(flake)
 
     def render(self, painter):
+        self.dust_emitter.render(painter)
         if not self.particles: return
         painter.save()
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -467,5 +574,6 @@ class ParticleSystem:
         if not self.enabled:
             self.particles.clear()
             for lst in self.particles_by_type.values(): lst.clear()
+            self.dust_emitter.clear()
         elif not self.particles and self.intensity > 0:
             self._warm_up()

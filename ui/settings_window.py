@@ -105,6 +105,11 @@ class SettingsWindow(QDialog):
         )
         layout.addWidget(self.sld_intensity["group"])
 
+        self.chk_variable_intensity = QCheckBox("Переменная интенсивность снегопада")
+        self.chk_variable_intensity.setChecked(bool(self._config.get("effects.variable_intensity", True)))
+        self.chk_variable_intensity.toggled.connect(lambda v: self._queue_change("effects.variable_intensity", v))
+        layout.addWidget(self.chk_variable_intensity)
+
         size_layout = QHBoxLayout()
         self.spn_size_min = self._create_spinbox(
             "Мин. размер снежинки", 1.0, 15.0, 0.5,
@@ -163,6 +168,21 @@ class SettingsWindow(QDialog):
         self.chk_accum_enabled.setChecked(bool(self._config.get("accumulation.enabled", True)))
         self.chk_accum_enabled.toggled.connect(lambda v: self._queue_change("accumulation.enabled", v))
         layout.addWidget(self.chk_accum_enabled)
+
+        self.chk_icons_accum_enabled = QCheckBox("Сугробы на ярлыках рабочего стола")
+        self.chk_icons_accum_enabled.setChecked(bool(self._config.get("accumulation.icons_enabled", True)))
+        self.chk_icons_accum_enabled.toggled.connect(lambda v: self._queue_change("accumulation.icons_enabled", v))
+        layout.addWidget(self.chk_icons_accum_enabled)
+
+        self.chk_windows_accum_enabled = QCheckBox("Сугробы на верхних границах открытых окон")
+        self.chk_windows_accum_enabled.setChecked(bool(self._config.get("accumulation.windows_enabled", True)))
+        self.chk_windows_accum_enabled.toggled.connect(lambda v: self._queue_change("accumulation.windows_enabled", v))
+        layout.addWidget(self.chk_windows_accum_enabled)
+
+        self.chk_snow_dust = QCheckBox("Снежная пыль с сугробов при сильном ветре")
+        self.chk_snow_dust.setChecked(bool(self._config.get("effects.snow_dust", True)))
+        self.chk_snow_dust.toggled.connect(lambda v: self._queue_change("effects.snow_dust", v))
+        layout.addWidget(self.chk_snow_dust)
 
         self.spn_max_height = self._create_spinbox(
             "Макс. высота сугробов", 6, 80, 2,
@@ -241,7 +261,7 @@ class SettingsWindow(QDialog):
 
         layout.addSpacing(12)
         info = QLabel(
-            "Winter Desktop v1.1.0\n"
+            "Winter Desktop v1.4.0\n"
             "Снегопад и сугробы на панели задач Windows 11\n\n"
             "Подсказки:\n"
             "• Увеличьте «Скорость таяния», чтобы сугробы исчезали быстрее\n"
@@ -378,6 +398,14 @@ class SettingsWindow(QDialog):
                 self._overlay.set_wind_direction(value)
             elif key == "accumulation.enabled":
                 self._overlay.set_accumulation_enabled(bool(value))
+            elif key == "accumulation.icons_enabled":
+                self._overlay.set_icons_accumulation_enabled(bool(value))
+            elif key == "accumulation.windows_enabled":
+                self._overlay.set_windows_accumulation_enabled(bool(value))
+            elif key == "effects.variable_intensity":
+                self._overlay.set_variable_intensity_enabled(bool(value))
+            elif key == "effects.snow_dust":
+                self._overlay.set_snow_dust_enabled(bool(value))
             elif key == "accumulation.max_height":
                 self._overlay.set_max_height(int(value))
             elif key == "accumulation.build_speed":
@@ -444,6 +472,7 @@ class SettingsWindow(QDialog):
 
         set_check(self.chk_enabled, self._config.get("enabled", True))
         set_slider(self.sld_intensity, int(round(self._config.get("snowfall.intensity", 0.6) * 100)))
+        set_check(self.chk_variable_intensity, self._config.get("effects.variable_intensity", True))
         set_spin(self.spn_size_min, float(self._config.get("snowfall.flake_size_min", 1.5)))
         set_spin(self.spn_size_max, float(self._config.get("snowfall.flake_size_max", 6.0)))
         set_slider(self.sld_speed, int(round(self._config.get("snowfall.fall_speed_multiplier", 1.0) * 100)))
@@ -455,6 +484,9 @@ class SettingsWindow(QDialog):
         self.cmb_wind_dir.blockSignals(False)
 
         set_check(self.chk_accum_enabled, self._config.get("accumulation.enabled", True))
+        set_check(self.chk_icons_accum_enabled, self._config.get("accumulation.icons_enabled", True))
+        set_check(self.chk_windows_accum_enabled, self._config.get("accumulation.windows_enabled", True))
+        set_check(self.chk_snow_dust, self._config.get("effects.snow_dust", True))
         set_spin(self.spn_max_height, int(self._config.get("accumulation.max_height", 24)))
         set_slider(self.sld_build, int(round(self._config.get("accumulation.build_speed", 0.5) * 100)))
         set_slider(self.sld_melt, int(round(self._config.get("accumulation.melt_speed", 0.15) * 100)))
@@ -483,6 +515,10 @@ class SettingsWindow(QDialog):
         self._overlay.set_wind_strength(defaults["snowfall"]["wind_strength"])
         self._overlay.set_wind_direction(defaults["snowfall"]["wind_direction"])
         self._overlay.set_accumulation_enabled(defaults["accumulation"]["enabled"])
+        self._overlay.set_icons_accumulation_enabled(defaults["accumulation"]["icons_enabled"])
+        self._overlay.set_windows_accumulation_enabled(defaults["accumulation"]["windows_enabled"])
+        self._overlay.set_variable_intensity_enabled(defaults["effects"]["variable_intensity"])
+        self._overlay.set_snow_dust_enabled(defaults["effects"]["snow_dust"])
         self._overlay.set_max_height(defaults["accumulation"]["max_height"])
         self._overlay.set_build_speed(defaults["accumulation"]["build_speed"])
         self._overlay.set_melt_speed(defaults["accumulation"]["melt_speed"])

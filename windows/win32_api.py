@@ -9,6 +9,10 @@ user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 shcore = ctypes.windll.shcore
 kernel32 = ctypes.windll.kernel32
+dwmapi = ctypes.windll.dwmapi
+
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_CLOAKED = 14
 
 HWND = wintypes.HWND
 HDC = wintypes.HDC
@@ -259,6 +263,18 @@ user32.GetDesktopWindow.restype = HWND
 
 user32.GetShellWindow.argtypes = []
 user32.GetShellWindow.restype = HWND
+
+user32.IsIconic.argtypes = [HWND]
+user32.IsIconic.restype = BOOL
+
+user32.IsZoomed.argtypes = [HWND]
+user32.IsZoomed.restype = BOOL
+
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = HWND
+
+dwmapi.DwmGetWindowAttribute.argtypes = [HWND, DWORD, LPVOID, DWORD]
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 
 try:
     user32.SetProcessDpiAwarenessContext.argtypes = [LPVOID]
@@ -538,6 +554,35 @@ def get_window_rect_safe(hwnd: HWND) -> RECT:
     rect = RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     return rect
+
+
+def get_window_extended_frame_bounds(hwnd: HWND) -> RECT:
+    """Returns DWM extended frame bounds (without invisible Win10/11 shadow margins), falling back to GetWindowRect."""
+    rect = RECT()
+    hr = dwmapi.DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        ctypes.byref(rect),
+        ctypes.sizeof(RECT),
+    )
+    if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
+        return rect
+    return get_window_rect_safe(hwnd)
+
+
+def is_window_cloaked(hwnd: HWND) -> bool:
+    """Checks if window is DWM-cloaked (hidden UWP/virtual-desktop/system shell window)."""
+    cloaked = DWORD(0)
+    hr = dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(DWORD))
+    return hr == 0 and cloaked.value != 0
+
+
+def is_window_maximized(hwnd: HWND) -> bool:
+    return bool(user32.IsZoomed(hwnd))
+
+
+def is_window_minimized(hwnd: HWND) -> bool:
+    return bool(user32.IsIconic(hwnd))
 
 
 def is_window_valid(hwnd: HWND) -> bool:

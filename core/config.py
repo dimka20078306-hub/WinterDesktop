@@ -34,6 +34,8 @@ DEFAULT_CONFIG = {
     },
     "accumulation": {
         "enabled": True,
+        "icons_enabled": True,
+        "windows_enabled": True,
         "max_height": 24,
         "build_speed": 0.5,
         "melt_speed": 0.15,
@@ -43,6 +45,8 @@ DEFAULT_CONFIG = {
         "turbulence": True,
         "melting": True,
         "drift_formation": True,
+        "variable_intensity": True,
+        "snow_dust": True,
     },
     "performance": {
         "max_particles": 400,
